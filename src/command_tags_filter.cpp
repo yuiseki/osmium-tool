@@ -253,12 +253,10 @@ void CommandTagsFilter::mark_rel_ids(const osmium::index::RelationsMapIndex& rel
 }
 
 bool CommandTagsFilter::find_relations_in_relations() {
-    m_vout << "  Reading input file to find relations in relations...\n";
+    m_vout << "  Finding relations in relations (in memory)...\n";
     osmium::index::RelationsMapStash stash;
 
-    ++m_count_passes;
-    osmium::io::Reader reader{m_input_file, osmium::osm_entity_bits::relation};
-    while (osmium::memory::Buffer buffer = reader.read()) {
+    for (const auto& buffer : m_buffers) {
         for (const auto& relation : buffer.select<osmium::Relation>()) {
             stash.add_members(relation);
             if (matches_relation(relation) != m_invert_match) {
@@ -273,7 +271,6 @@ bool CommandTagsFilter::find_relations_in_relations() {
             }
         }
     }
-    reader.close();
 
     if (stash.empty()) {
         return false;
@@ -288,11 +285,9 @@ bool CommandTagsFilter::find_relations_in_relations() {
 }
 
 void CommandTagsFilter::find_nodes_and_ways_in_relations() {
-    m_vout << "  Reading input file to find nodes/ways in relations...\n";
+    m_vout << "  Finding nodes/ways in relations (in memory)...\n";
 
-    ++m_count_passes;
-    osmium::io::Reader reader{m_input_file, osmium::osm_entity_bits::relation};
-    while (osmium::memory::Buffer buffer = reader.read()) {
+    for (const auto& buffer : m_buffers) {
         for (const auto& relation : buffer.select<osmium::Relation>()) {
             if (m_referenced_ids(osmium::item_type::relation).get(relation.positive_id())) {
                 for (const auto& member : relation.members()) {
@@ -305,15 +300,12 @@ void CommandTagsFilter::find_nodes_and_ways_in_relations() {
             }
         }
     }
-    reader.close();
 }
 
 void CommandTagsFilter::find_nodes_in_ways() {
-    m_vout << "  Reading input file to find nodes in ways...\n";
+    m_vout << "  Finding nodes in ways (in memory)...\n";
 
-    ++m_count_passes;
-    osmium::io::Reader reader{m_input_file, osmium::osm_entity_bits::way};
-    while (osmium::memory::Buffer buffer = reader.read()) {
+    for (const auto& buffer : m_buffers) {
         for (const auto& way : buffer.select<osmium::Way>()) {
             if (matches_way(way) != m_invert_match) {
                 m_matching_ids(osmium::item_type::way).set(way.positive_id());
@@ -323,7 +315,18 @@ void CommandTagsFilter::find_nodes_in_ways() {
             }
         }
     }
+}
+
+void CommandTagsFilter::load_into_memory() {
+    m_vout << "Loading input file into memory...\n";
+    ++m_count_passes;
+    osmium::io::Reader reader{m_input_file, osmium::osm_entity_bits::nwr};
+    m_input_header = reader.header();
+    while (auto buffer = reader.read()) {
+        m_buffers.push_back(std::move(buffer));
+    }
     reader.close();
+    m_vout << "Loaded " << m_buffers.size() << " buffers into memory.\n";
 }
 
 void CommandTagsFilter::find_referenced_objects() {
@@ -343,12 +346,9 @@ void CommandTagsFilter::find_referenced_objects() {
     m_vout << "Done following references.\n";
 }
 
-void CommandTagsFilter::copy_matching_objects(osmium::io::Reader& reader, osmium::io::Writer& writer) {
-    m_vout << "Copying matching objects to output file...\n";
-    ++m_count_passes;
-    osmium::ProgressBar progress_bar{reader.file_size(), display_progress()};
-    while (osmium::memory::Buffer buffer = reader.read()) {
-        progress_bar.update(reader.offset());
+void CommandTagsFilter::copy_matching_objects(osmium::io::Writer& writer) {
+    m_vout << "Copying matching objects to output file (from memory)...\n";
+    for (auto& buffer : m_buffers) {
         for (auto& object : buffer.select<osmium::OSMObject>()) {
             if (m_matching_ids(object.type()).get(object.positive_id())) {
                 writer(object);
@@ -362,30 +362,26 @@ void CommandTagsFilter::copy_matching_objects(osmium::io::Reader& reader, osmium
             }
         }
     }
-    progress_bar.done();
 }
 
 bool CommandTagsFilter::run() {
     m_vout << "Opening output file...\n";
     osmium::io::Writer writer{m_output_file, m_output_overwrite, m_fsync};
 
+    load_into_memory();
+
+    osmium::io::Header header{m_input_header};
+    setup_header(header);
+    writer.set_header(header);
+
     if (m_add_referenced_objects) {
         find_referenced_objects();
     }
 
-    m_vout << "Opening input file...\n";
-    osmium::io::Reader reader{m_input_file, get_needed_types()};
-    osmium::io::Header header{reader.header()};
-    setup_header(header);
-    writer.set_header(header);
-
-    copy_matching_objects(reader, writer);
+    copy_matching_objects(writer);
 
     m_vout << "Closing output file...\n";
     writer.close();
-
-    m_vout << "Closing input file...\n";
-    reader.close();
 
     show_memory_used();
 

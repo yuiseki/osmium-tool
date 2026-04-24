@@ -29,8 +29,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <osmium/index/id_set.hpp>
 #include <osmium/index/nwr_array.hpp>
 #include <osmium/index/relations_map.hpp>
+#include <osmium/io/header.hpp>
 #include <osmium/io/reader.hpp>
 #include <osmium/io/writer.hpp>
+#include <osmium/memory/buffer.hpp>
 #include <osmium/osm/entity_bits.hpp>
 #include <osmium/osm/item_type.hpp>
 #include <osmium/osm/types.hpp>
@@ -47,6 +49,10 @@ class CommandTagsFilter : public CommandWithSingleOSMInput, public with_osm_outp
     osmium::nwr_array<osmium::index::IdSetDense<osmium::unsigned_object_id_type>> m_matching_ids;
     osmium::nwr_array<osmium::index::IdSetDense<osmium::unsigned_object_id_type>> m_referenced_ids;
 
+    // All input buffers loaded into memory on the first (and only) file read.
+    std::vector<osmium::memory::Buffer> m_buffers;
+    osmium::io::Header m_input_header;
+
     int m_count_passes = 0;
     bool m_add_referenced_objects = true;
     bool m_invert_match = false;
@@ -54,6 +60,7 @@ class CommandTagsFilter : public CommandWithSingleOSMInput, public with_osm_outp
 
     osmium::osm_entity_bits::type get_needed_types() const;
 
+    void load_into_memory();
     void find_referenced_objects();
 
     void add_nodes(const osmium::Way& way);
@@ -73,7 +80,7 @@ class CommandTagsFilter : public CommandWithSingleOSMInput, public with_osm_outp
     void parse_and_add_expression(const std::string& expression);
     void read_expressions_file(const std::string& file_name);
 
-    void copy_matching_objects(osmium::io::Reader& reader, osmium::io::Writer& writer);
+    void copy_matching_objects(osmium::io::Writer& writer);
 
 public:
 
