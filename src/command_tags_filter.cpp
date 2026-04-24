@@ -32,13 +32,16 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <osmium/memory/buffer.hpp>
 #include <osmium/osm.hpp>
 #include <osmium/tags/taglist.hpp>
+#include <osmium/thread/pool.hpp>
 #include <osmium/util/progress_bar.hpp>
 #include <osmium/util/verbose_output.hpp>
 
 #include <boost/program_options.hpp>
 
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <future>
 #include <string>
 #include <utility>
 #include <vector>
@@ -258,21 +261,73 @@ bool CommandTagsFilter::find_relations_in_relations() {
 
     ++m_count_passes;
     osmium::io::Reader reader{m_input_file, osmium::osm_entity_bits::relation};
+
+    // Parallel pattern: workers do tag matching and collect thread-local
+    // ID lists + stash pairs; main thread merges into shared state.
+    using StashPair = std::pair<osmium::unsigned_object_id_type,
+                                osmium::unsigned_object_id_type>;
+    struct P1Result {
+        std::vector<osmium::unsigned_object_id_type> match_rels;
+        std::vector<osmium::unsigned_object_id_type> ref_nodes;
+        std::vector<osmium::unsigned_object_id_type> ref_ways;
+        std::vector<StashPair> stash_pairs;
+    };
+    auto& pool = osmium::thread::Pool::default_instance();
+    std::deque<std::future<P1Result>> futures;
+    const std::size_t max_inflight =
+        static_cast<std::size_t>(pool.num_threads()) * 2 + 1;
+
+    auto drain_one = [&]() {
+        auto result = futures.front().get();
+        futures.pop_front();
+        for (const auto id : result.match_rels) {
+            m_matching_ids(osmium::item_type::relation).set(id);
+        }
+        for (const auto id : result.ref_nodes) {
+            m_referenced_ids(osmium::item_type::node).set(id);
+        }
+        for (const auto id : result.ref_ways) {
+            m_referenced_ids(osmium::item_type::way).set(id);
+        }
+        for (const auto& p : result.stash_pairs) {
+            stash.add(p.first, p.second);
+        }
+    };
+
     while (osmium::memory::Buffer buffer = reader.read()) {
-        for (const auto& relation : buffer.select<osmium::Relation>()) {
-            stash.add_members(relation);
-            if (matches_relation(relation) != m_invert_match) {
-                m_matching_ids(osmium::item_type::relation).set(relation.positive_id());
-                for (const auto& member : relation.members()) {
-                    if (member.type() == osmium::item_type::node) {
-                        m_referenced_ids(osmium::item_type::node).set(member.positive_ref());
-                    } else if (member.type() == osmium::item_type::way) {
-                        m_referenced_ids(osmium::item_type::way).set(member.positive_ref());
+        if (futures.size() >= max_inflight) {
+            drain_one();
+        }
+        futures.push_back(pool.submit(
+            [this, b = std::move(buffer)]() {
+                P1Result r;
+                for (const auto& relation : b.select<osmium::Relation>()) {
+                    // Replicate RelationsMapStash::add_members logic locally.
+                    for (const auto& member : relation.members()) {
+                        if (member.type() == osmium::item_type::relation) {
+                            r.stash_pairs.emplace_back(member.positive_ref(),
+                                                       relation.positive_id());
+                        }
+                    }
+                    if (matches_relation(relation) != m_invert_match) {
+                        r.match_rels.push_back(relation.positive_id());
+                        for (const auto& member : relation.members()) {
+                            if (member.type() == osmium::item_type::node) {
+                                r.ref_nodes.push_back(member.positive_ref());
+                            } else if (member.type() == osmium::item_type::way) {
+                                r.ref_ways.push_back(member.positive_ref());
+                            }
+                        }
                     }
                 }
-            }
-        }
+                return r;
+            }));
     }
+
+    while (!futures.empty()) {
+        drain_one();
+    }
+
     reader.close();
 
     if (stash.empty()) {
@@ -292,19 +347,53 @@ void CommandTagsFilter::find_nodes_and_ways_in_relations() {
 
     ++m_count_passes;
     osmium::io::Reader reader{m_input_file, osmium::osm_entity_bits::relation};
+
+    // Same parallel pattern as find_nodes_in_ways.
+    using ResultT = std::pair<std::vector<osmium::unsigned_object_id_type>,
+                              std::vector<osmium::unsigned_object_id_type>>;
+    auto& pool = osmium::thread::Pool::default_instance();
+    std::deque<std::future<ResultT>> futures;
+    const std::size_t max_inflight =
+        static_cast<std::size_t>(pool.num_threads()) * 2 + 1;
+
+    auto drain_one = [&]() {
+        auto result = futures.front().get();
+        futures.pop_front();
+        for (const auto id : result.first) {
+            m_referenced_ids(osmium::item_type::node).set(id);
+        }
+        for (const auto id : result.second) {
+            m_referenced_ids(osmium::item_type::way).set(id);
+        }
+    };
+
     while (osmium::memory::Buffer buffer = reader.read()) {
-        for (const auto& relation : buffer.select<osmium::Relation>()) {
-            if (m_referenced_ids(osmium::item_type::relation).get(relation.positive_id())) {
-                for (const auto& member : relation.members()) {
-                    if (member.type() == osmium::item_type::node) {
-                        m_referenced_ids(osmium::item_type::node).set(member.positive_ref());
-                    } else if (member.type() == osmium::item_type::way) {
-                        m_referenced_ids(osmium::item_type::way).set(member.positive_ref());
+        if (futures.size() >= max_inflight) {
+            drain_one();
+        }
+        futures.push_back(pool.submit(
+            [this, b = std::move(buffer)]() {
+                std::vector<osmium::unsigned_object_id_type> local_ref_nodes;
+                std::vector<osmium::unsigned_object_id_type> local_ref_ways;
+                for (const auto& relation : b.select<osmium::Relation>()) {
+                    if (m_referenced_ids(osmium::item_type::relation).get(relation.positive_id())) {
+                        for (const auto& member : relation.members()) {
+                            if (member.type() == osmium::item_type::node) {
+                                local_ref_nodes.push_back(member.positive_ref());
+                            } else if (member.type() == osmium::item_type::way) {
+                                local_ref_ways.push_back(member.positive_ref());
+                            }
+                        }
                     }
                 }
-            }
-        }
+                return ResultT{std::move(local_ref_nodes), std::move(local_ref_ways)};
+            }));
     }
+
+    while (!futures.empty()) {
+        drain_one();
+    }
+
     reader.close();
 }
 
@@ -313,16 +402,60 @@ void CommandTagsFilter::find_nodes_in_ways() {
 
     ++m_count_passes;
     osmium::io::Reader reader{m_input_file, osmium::osm_entity_bits::way};
-    while (osmium::memory::Buffer buffer = reader.read()) {
-        for (const auto& way : buffer.select<osmium::Way>()) {
-            if (matches_way(way) != m_invert_match) {
-                m_matching_ids(osmium::item_type::way).set(way.positive_id());
-                add_nodes(way);
-            } else if (m_referenced_ids(osmium::item_type::way).get(way.positive_id())) {
-                add_nodes(way);
-            }
+
+    // Parallelize the tag-matching loop via the libosmium thread pool.
+    // Each buffer is processed by a worker that produces thread-local
+    // vectors of (matching way IDs, referenced node IDs). The main thread
+    // drains futures in order and applies them to the shared IdSetDense
+    // bitmaps, which are not thread-safe for writes but are cheap to update.
+    using ResultT = std::pair<std::vector<osmium::unsigned_object_id_type>,
+                              std::vector<osmium::unsigned_object_id_type>>;
+    auto& pool = osmium::thread::Pool::default_instance();
+    std::deque<std::future<ResultT>> futures;
+    const std::size_t max_inflight =
+        static_cast<std::size_t>(pool.num_threads()) * 2 + 1;
+
+    auto drain_one = [&]() {
+        auto result = futures.front().get();
+        futures.pop_front();
+        for (const auto id : result.first) {
+            m_matching_ids(osmium::item_type::way).set(id);
         }
+        for (const auto id : result.second) {
+            m_referenced_ids(osmium::item_type::node).set(id);
+        }
+    };
+
+    while (osmium::memory::Buffer buffer = reader.read()) {
+        if (futures.size() >= max_inflight) {
+            drain_one();
+        }
+        futures.push_back(pool.submit(
+            [this, b = std::move(buffer)]() {
+                std::vector<osmium::unsigned_object_id_type> local_match_ways;
+                std::vector<osmium::unsigned_object_id_type> local_ref_nodes;
+                for (const auto& way : b.select<osmium::Way>()) {
+                    bool should_add_nodes = false;
+                    if (matches_way(way) != m_invert_match) {
+                        local_match_ways.push_back(way.positive_id());
+                        should_add_nodes = true;
+                    } else if (m_referenced_ids(osmium::item_type::way).get(way.positive_id())) {
+                        should_add_nodes = true;
+                    }
+                    if (should_add_nodes) {
+                        for (const auto& nr : way.nodes()) {
+                            local_ref_nodes.push_back(nr.positive_ref());
+                        }
+                    }
+                }
+                return ResultT{std::move(local_match_ways), std::move(local_ref_nodes)};
+            }));
     }
+
+    while (!futures.empty()) {
+        drain_one();
+    }
+
     reader.close();
 }
 
@@ -347,21 +480,61 @@ void CommandTagsFilter::copy_matching_objects(osmium::io::Reader& reader, osmium
     m_vout << "Copying matching objects to output file...\n";
     ++m_count_passes;
     osmium::ProgressBar progress_bar{reader.file_size(), display_progress()};
-    while (osmium::memory::Buffer buffer = reader.read()) {
-        progress_bar.update(reader.offset());
-        for (auto& object : buffer.select<osmium::OSMObject>()) {
-            if (m_matching_ids(object.type()).get(object.positive_id())) {
-                writer(object);
-            } else if ((!m_add_referenced_objects || object.type() == osmium::item_type::node) && matches_object(object) != m_invert_match) {
-                writer(object);
-            } else if (m_referenced_ids(object.type()).get(object.positive_id())) {
-                if (m_remove_tags) {
-                    object.remove_tags();
-                }
+
+    // Parallel filter pattern: workers compute per-object "keep" flags and
+    // optionally apply remove_tags in place. Main thread iterates the returned
+    // buffer (with preserved ordering) and writes kept objects.
+    struct P4Result {
+        osmium::memory::Buffer buffer;
+        std::vector<char> keep_flags;
+    };
+    auto& pool = osmium::thread::Pool::default_instance();
+    std::deque<std::future<P4Result>> futures;
+    const std::size_t max_inflight =
+        static_cast<std::size_t>(pool.num_threads()) * 2 + 1;
+
+    auto drain_one = [&]() {
+        auto result = futures.front().get();
+        futures.pop_front();
+        std::size_t i = 0;
+        for (auto& object : result.buffer.select<osmium::OSMObject>()) {
+            if (result.keep_flags[i]) {
                 writer(object);
             }
+            ++i;
         }
+    };
+
+    while (osmium::memory::Buffer buffer = reader.read()) {
+        progress_bar.update(reader.offset());
+        if (futures.size() >= max_inflight) {
+            drain_one();
+        }
+        futures.push_back(pool.submit(
+            [this, b = std::move(buffer)]() mutable {
+                std::vector<char> flags;
+                for (auto& object : b.select<osmium::OSMObject>()) {
+                    char keep = 0;
+                    if (m_matching_ids(object.type()).get(object.positive_id())) {
+                        keep = 1;
+                    } else if ((!m_add_referenced_objects || object.type() == osmium::item_type::node) && matches_object(object) != m_invert_match) {
+                        keep = 1;
+                    } else if (m_referenced_ids(object.type()).get(object.positive_id())) {
+                        keep = 1;
+                        if (m_remove_tags) {
+                            object.remove_tags();
+                        }
+                    }
+                    flags.push_back(keep);
+                }
+                return P4Result{std::move(b), std::move(flags)};
+            }));
     }
+
+    while (!futures.empty()) {
+        drain_one();
+    }
+
     progress_bar.done();
 }
 
