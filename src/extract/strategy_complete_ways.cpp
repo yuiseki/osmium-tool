@@ -22,6 +22,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "strategy_complete_ways.hpp"
 
+#include "../exception.hpp"
 #include "../util.hpp"
 
 #include <osmium/handler/check_order.hpp>
@@ -30,6 +31,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace strategy_complete_ways {
@@ -50,13 +52,22 @@ namespace strategy_complete_ways {
         }
 
         for (const auto& option : options) {
-            if (option.first != "relations") {
+            if (option.first != "relations" && option.first != "buffer_size") {
                 warning(std::string{"Ignoring unknown option '"} + option.first + "' for 'complete_ways' strategy.\n");
             }
         }
 
         if (options.is_false("relations")) {
             m_read_types = osmium::osm_entity_bits::node | osmium::osm_entity_bits::way;
+        }
+
+        const auto& buffer_size_str = options.get("buffer_size");
+        if (!buffer_size_str.empty()) {
+            try {
+                m_buffer_size = std::stoul(buffer_size_str);
+            } catch (const std::exception&) {
+                throw argument_error{std::string{"Invalid value for 'buffer_size' option: '"} + buffer_size_str + "'"};
+            }
         }
     }
 

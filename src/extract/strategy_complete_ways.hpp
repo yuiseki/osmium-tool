@@ -51,12 +51,17 @@ namespace strategy_complete_ways {
         using extract_data = ExtractData<Data>;
         std::vector<extract_data> m_extracts;
         osmium::osm_entity_bits::type m_read_types = osmium::osm_entity_bits::nwr;
+        std::size_t m_buffer_size = 10UL * 1024UL * 1024UL;
 
     public:
 
         explicit Strategy(const std::vector<std::unique_ptr<Extract>>& extracts, const osmium::Options& options);
 
         const char* name() const noexcept override final;
+
+        std::size_t write_buffer_size() const noexcept override final {
+            return m_buffer_size;
+        }
 
         void run(osmium::VerboseOutput& vout, bool display_progress, const osmium::io::File& input_file) override final;
 

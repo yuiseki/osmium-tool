@@ -651,7 +651,8 @@ bool CommandExtract::run() {
             file_header.add_box(extract->envelope());
         }
         init_header(file_header, input_header, extract->header_options());
-        extract->open_file(file_header, m_output_overwrite, m_fsync, &m_clean);
+        extract->open_file(file_header, m_output_overwrite, m_fsync, &m_clean,
+                           m_strategy->write_buffer_size());
     }
 
     m_strategy->run(m_vout, display_progress(), m_input_file);

@@ -45,17 +45,19 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 class Extract {
 
-    static constexpr const std::size_t buffer_size = 10UL * 1024UL * 1024UL;
+    static constexpr const std::size_t default_buffer_size = 10UL * 1024UL * 1024UL;
 
     osmium::io::File m_output_file;
     std::string m_description;
     std::vector<std::string> m_header_options;
     osmium::Box m_envelope;
 
+    std::size_t m_buffer_size = default_buffer_size;
+
     // Double-buffering: the main thread fills m_fill_buffer while the writer
     // thread flushes m_flush_buffer to disk asynchronously.
-    osmium::memory::Buffer m_fill_buffer{buffer_size, osmium::memory::Buffer::auto_grow::no};
-    osmium::memory::Buffer m_flush_buffer{buffer_size, osmium::memory::Buffer::auto_grow::no};
+    osmium::memory::Buffer m_fill_buffer{default_buffer_size, osmium::memory::Buffer::auto_grow::no};
+    osmium::memory::Buffer m_flush_buffer{default_buffer_size, osmium::memory::Buffer::auto_grow::no};
 
     std::unique_ptr<osmium::io::Writer> m_writer;
     const OptionClean* m_clean = nullptr;
@@ -113,7 +115,7 @@ public:
         return *m_writer;
     }
 
-    void open_file(const osmium::io::Header& header, osmium::io::overwrite output_overwrite, osmium::io::fsync sync, OptionClean const* clean);
+    void open_file(const osmium::io::Header& header, osmium::io::overwrite output_overwrite, osmium::io::fsync sync, OptionClean const* clean, std::size_t buffer_size = default_buffer_size);
 
     void close_file();
 

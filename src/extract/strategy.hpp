@@ -81,6 +81,10 @@ public:
     virtual void show_arguments(osmium::VerboseOutput& /*vout*/) {
     }
 
+    virtual std::size_t write_buffer_size() const noexcept {
+        return 10UL * 1024UL * 1024UL;
+    }
+
     virtual void run(osmium::VerboseOutput& vout, bool display_progress, const osmium::io::File& input_file) = 0;
 
 }; // class ExtractStrategy

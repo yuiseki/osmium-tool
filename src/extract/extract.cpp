@@ -44,7 +44,7 @@ void Extract::writer_loop() {
             // been moved out and is no longer shared.
             m_clean->apply_to(m_flush_buffer);
             auto buf = std::move(m_flush_buffer);
-            m_flush_buffer = osmium::memory::Buffer{buffer_size,
+            m_flush_buffer = osmium::memory::Buffer{m_buffer_size,
                                                      osmium::memory::Buffer::auto_grow::no};
             m_flush_pending = false;
             lock.unlock();
@@ -76,7 +76,7 @@ void Extract::swap_and_flush() {
     check_writer_exception();
 
     std::swap(m_fill_buffer, m_flush_buffer);
-    m_fill_buffer = osmium::memory::Buffer{buffer_size,
+    m_fill_buffer = osmium::memory::Buffer{m_buffer_size,
                                            osmium::memory::Buffer::auto_grow::no};
     m_flush_pending = true;
     lock.unlock();
@@ -86,8 +86,12 @@ void Extract::swap_and_flush() {
 void Extract::open_file(const osmium::io::Header& header,
                         osmium::io::overwrite output_overwrite,
                         osmium::io::fsync sync,
-                        OptionClean const* clean) {
+                        OptionClean const* clean,
+                        std::size_t buffer_size) {
     m_clean = clean;
+    m_buffer_size = buffer_size;
+    m_fill_buffer = osmium::memory::Buffer{m_buffer_size, osmium::memory::Buffer::auto_grow::no};
+    m_flush_buffer = osmium::memory::Buffer{m_buffer_size, osmium::memory::Buffer::auto_grow::no};
     m_writer = std::make_unique<osmium::io::Writer>(m_output_file, header,
                                                      output_overwrite, sync);
     m_writer_thread = std::thread{&Extract::writer_loop, this};
