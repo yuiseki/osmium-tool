@@ -30,6 +30,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <cstdlib>
 #include <memory>
 #include <vector>
+#include <cstdint>
 
 namespace strategy_complete_ways {
 
@@ -92,10 +93,56 @@ namespace strategy_complete_ways {
             for (const auto& nr : way.nodes()) {
                 if (e->node_ids.get(nr.positive_ref())) {
                     e->way_ids.set(way.positive_id());
-                    for (const auto& nr : way.nodes()) {
-                        e->extra_node_ids.set(nr.ref());
+                    for (const auto& nr2 : way.nodes()) {
+                        e->extra_node_ids.set(nr2.ref());
                     }
                     return;
+                }
+            }
+        }
+
+        // Optimized bulk override (施策4): scan way.nodes() exactly twice for all
+        // extracts combined, instead of N×2 times with the default per-extract loop.
+        //
+        // Pass A: single forward scan to find which extracts claim this way.
+        // Pass B: one shared scan to set extra_node_ids for all matched extracts.
+        //
+        // For N=16 extracts this reduces node-list traversals from up to 32 to 2.
+        void eway_all(std::vector<extract_data>& exts, const osmium::Way& way) {
+            const std::size_t n = exts.size();
+            // Use a uint64_t bitmask when N ≤ 64 (always true in practice).
+            // found_mask bit i: extract i has already been claimed.
+            std::uint64_t found_mask = 0;
+            std::size_t remaining = n;
+
+            // Pass A: find which extracts contain at least one node of this way.
+            for (const auto& nr : way.nodes()) {
+                const auto node_id = nr.positive_ref();
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (!(found_mask & (std::uint64_t{1} << i)) &&
+                        exts[i].node_ids.get(node_id)) {
+                        found_mask |= std::uint64_t{1} << i;
+                        exts[i].way_ids.set(way.positive_id());
+                        if (--remaining == 0) {
+                            goto pass_b;  // All extracts matched; skip rest of A.
+                        }
+                    }
+                }
+            }
+
+            if (found_mask == 0) {
+                return;  // No extract claims this way.
+            }
+
+            pass_b:
+            // Pass B: commit extra_node_ids for every matched extract in one shared scan.
+            for (const auto& nr : way.nodes()) {
+                const auto node_ref = nr.ref();
+                std::uint64_t mask = found_mask;
+                while (mask) {
+                    const std::size_t i = static_cast<std::size_t>(__builtin_ctzll(mask));
+                    exts[i].extra_node_ids.set(node_ref);
+                    mask &= mask - 1;  // clear lowest set bit
                 }
             }
         }

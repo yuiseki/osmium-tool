@@ -29,37 +29,68 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <osmium/io/header.hpp>
 #include <osmium/io/writer.hpp>
 #include <osmium/io/writer_options.hpp>
+#include <osmium/memory/buffer.hpp>
 #include <osmium/memory/item.hpp>
 #include <osmium/osm/box.hpp>
 #include <osmium/osm/location.hpp>
 
+#include <condition_variable>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 class Extract {
 
-    static constexpr const std::size_t buffer_size = 10UL * 1024UL * 1024UL;
+    // 64 MB per extract × 16 extracts = 1 GB total fill buffers.
+    // The flush buffers add another 1 GB, so peak overhead is ~2 GB — well
+    // within the available RAM on target machines.
+    static constexpr const std::size_t buffer_size = 64UL * 1024UL * 1024UL;
 
     osmium::io::File m_output_file;
     std::string m_description;
     std::vector<std::string> m_header_options;
     osmium::Box m_envelope;
-    osmium::memory::Buffer m_buffer{buffer_size, osmium::memory::Buffer::auto_grow::no};
+
+    // Double-buffering: main thread fills m_fill_buffer while the writer
+    // thread flushes m_flush_buffer to the osmium Writer asynchronously.
+    osmium::memory::Buffer m_fill_buffer{buffer_size, osmium::memory::Buffer::auto_grow::no};
+    osmium::memory::Buffer m_flush_buffer{buffer_size, osmium::memory::Buffer::auto_grow::no};
+
     std::unique_ptr<osmium::io::Writer> m_writer;
     const OptionClean* m_clean = nullptr;
+
+    std::thread             m_writer_thread;
+    std::mutex              m_mutex;
+    std::condition_variable m_cv;
+    bool                    m_flush_pending = false;
+    bool                    m_shutdown      = false;
+    std::exception_ptr      m_writer_exception;
+
+    // Background writer loop: waits for m_flush_pending, flushes m_flush_buffer,
+    // then signals completion.
+    void writer_loop();
+
+    // Called by write() when m_fill_buffer is full.
+    // Waits until the writer thread is idle, then swaps fill/flush buffers
+    // and wakes the writer thread.
+    void swap_and_flush();
+
+    // Rethrows any exception captured by the writer thread.
+    void check_writer_exception();
 
 public:
 
     Extract(const osmium::io::File& output_file, const std::string& description, const osmium::Box& envelope) :
         m_output_file(output_file),
         m_description(description),
-        m_envelope(envelope),
-        m_writer(nullptr) {
+        m_envelope(envelope) {
     }
 
-    virtual ~Extract() = default;
+    virtual ~Extract();
 
     const std::string& output() const noexcept {
         return m_output_file.filename();
